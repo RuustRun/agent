@@ -572,6 +572,16 @@ func (e *engineClient) Create(ctx context.Context, spec contract.WorkloadSpec, v
 		// There is deliberately no egress or bandwidth cap here. Egress is
 		// unmetered on every tier. Rate-based fair use lives elsewhere (phase 6),
 		// not as a hard cap on the container.
+		//
+		// Rotated logs. Without a cap the json-file log grows forever: a crash-looping
+		// Egg wrote 1.5 GB, and because the daemon scans the whole file to honour the
+		// status report's "since" cursor, every report for it took over 20 seconds and
+		// the host's heartbeat slipped past the down threshold. The agent ships new lines
+		// to the control plane every tick, so a small local window is all it needs.
+		LogConfig: container.LogConfig{
+			Type:   "json-file",
+			Config: map[string]string{"max-size": logMaxSize, "max-file": logMaxFiles},
+		},
 	}
 
 	// Persistent volumes for stateful Eggs (databases). Each is a named Docker
@@ -920,6 +930,12 @@ func (e *engineClient) TakeReleaseReports() map[string]*contract.ReleaseReport {
 // statefulStopTimeout is how long (seconds) a database container is given to shut down
 // cleanly before it is killed.
 const statefulStopTimeout = 60
+
+// Per-container log rotation: at most logMaxFiles files of logMaxSize each.
+const (
+	logMaxSize  = "10m"
+	logMaxFiles = "3"
+)
 
 // Stop shuts a container down cleanly, then removes it. The engine's stop signal and the
 // container's own stop timeout apply (statefulStopTimeout for a database, the daemon

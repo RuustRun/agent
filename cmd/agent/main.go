@@ -1036,6 +1036,14 @@ func isNetnsPermissionError(err error) bool {
 	return strings.Contains(s, "permission denied") || strings.Contains(s, "operation not permitted")
 }
 
+// statusReadConcurrency bounds how many containers' stats and logs are read at once
+// for a status report, and statusReadTimeout caps each container's reads, so the report
+// (which is the host's heartbeat) stays well inside the control plane's down window.
+const (
+	statusReadConcurrency = 8
+	statusReadTimeout     = 8 * time.Second
+)
+
 // reportStatus performs POST /api/v1/hosts/:id/status with per-container health,
 // restart counts and cgroup usage. A failure here is logged and swallowed: the
 // control plane's dead-host timer will notice, and the next tick tries again.
@@ -1050,23 +1058,48 @@ func (a *agent) reportStatus(ctx context.Context, appliedVersion string) {
 		a.logSince = make(map[string]string)
 	}
 
-	health := make([]contract.ContainerHealth, 0, len(containers))
-	for _, c := range containers {
-		// Usage comes from the Docker Engine API so it is real on macOS and Linux
-		// alike. A stats hiccup for one container must not sink the whole report.
-		usage, uerr := a.docker.Stats(ctx, c.ID)
-		if uerr != nil {
-			a.log.Warn("could not read container stats", "workloadId", c.WorkloadID, "err", uerr)
-			usage = contract.CgroupUsage{}
-		}
+	// Stats and new log lines for every container, read concurrently and each under its
+	// own timeout. Read one after another, a stats sample costs 2 to 3 seconds and a log
+	// read on an oversized log file over 20, so a host with a few busy Eggs took over a
+	// minute to report and its heartbeat tripped the control plane's down alert. A slow
+	// container now costs at most statusReadTimeout and never holds up the others: its
+	// usage is zero and its log cursor stays put, so the lines are picked up next tick.
+	type sample struct {
+		usage contract.CgroupUsage
+		logs  []contract.LogLine
+	}
+	samples := make([]sample, len(containers))
+	sem := make(chan struct{}, statusReadConcurrency)
+	var wg sync.WaitGroup
+	for i, c := range containers {
+		since := a.logSince[c.ID]
+		wg.Add(1)
+		go func(i int, c docker.Container, since string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			rctx, cancel := context.WithTimeout(ctx, statusReadTimeout)
+			defer cancel()
+			// A stats or log hiccup for one container must not sink the whole report.
+			usage, uerr := a.docker.Stats(rctx, c.ID)
+			if uerr != nil {
+				a.log.Warn("could not read container stats", "workloadId", c.WorkloadID, "err", uerr)
+				usage = contract.CgroupUsage{}
+			}
+			// Ship only log lines newer than the last report.
+			logs, lerr := a.docker.Logs(rctx, c.ID, since)
+			if lerr != nil {
+				a.log.Warn("could not read container logs", "workloadId", c.WorkloadID, "err", lerr)
+				logs = nil
+			}
+			samples[i] = sample{usage: usage, logs: logs}
+		}(i, c, since)
+	}
+	wg.Wait()
 
-		// Ship only log lines newer than the last report. A log hiccup for one
-		// container must not sink the whole report either.
-		logs, lerr := a.docker.Logs(ctx, c.ID, a.logSince[c.ID])
-		if lerr != nil {
-			a.log.Warn("could not read container logs", "workloadId", c.WorkloadID, "err", lerr)
-			logs = nil
-		}
+	health := make([]contract.ContainerHealth, 0, len(containers))
+	for i, c := range containers {
+		usage, logs := samples[i].usage, samples[i].logs
 		if n := len(logs); n > 0 {
 			a.logSince[c.ID] = logs[n-1].Ts // advance the cursor to the newest line
 		}
