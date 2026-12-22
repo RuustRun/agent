@@ -12,6 +12,7 @@ import (
 
 	"github.com/RuustRun/agent/internal/contract"
 	"github.com/RuustRun/agent/internal/docker"
+	"github.com/RuustRun/agent/internal/hostfacts"
 	"github.com/RuustRun/agent/internal/reconcile"
 )
 
@@ -66,6 +67,10 @@ func TestStatusReportNotHeldUpBySlowContainer(t *testing.T) {
 		logs:           newLogRing(10),
 		restartLimiter: reconcile.NewCrashLoopLimiter(reconcile.DefaultMaxCrashRestarts, 0),
 	}
+
+	// The first host facts read on Linux runs apt-check (cached for hours after), which
+	// is not what this test times, so warm it up first.
+	hostfacts.Detect()
 
 	start := time.Now()
 	a.reportStatus(context.Background(), "v1")
